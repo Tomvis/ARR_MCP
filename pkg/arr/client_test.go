@@ -323,6 +323,30 @@ func TestLoginFailureReportsStatus(t *testing.T) {
 	}
 }
 
+// qBittorrent 5.2 answers a login it accepts without credentials (a client on
+// the auth-bypass whitelist) with 204 and no body instead of 200 "Ok.".
+func TestLoginAcceptsNoContent(t *testing.T) {
+	srv, _ := fakeService(t, 204, "")
+	c := NewClient(srv.URL, QBittorrentSpec, Credentials{Username: "u", Password: "pw"})
+
+	if _, err := c.Get(context.Background(), "/torrents/info"); err != nil {
+		t.Fatalf("Get returned error: %v", err)
+	}
+}
+
+// Every request names a desktop browser rather than Go's default agent.
+func TestClientSendsBrowserUserAgent(t *testing.T) {
+	srv, got := fakeService(t, 200, `{}`)
+	c := NewClient(srv.URL, SonarrSpec, Credentials{APIKey: "secret"})
+
+	if _, err := c.Get(context.Background(), "/series"); err != nil {
+		t.Fatalf("Get returned error: %v", err)
+	}
+	if ua := got.header.Get("User-Agent"); !strings.Contains(ua, "Chrome/") {
+		t.Errorf("User-Agent = %q, want a Chrome desktop agent", ua)
+	}
+}
+
 // Jellyfin wants the key inside a scheme, not as a bare header value, and the
 // value must be exactly this: a stray space or quote is a 401.
 func TestAuthHeaderFormatWrapsTheKey(t *testing.T) {

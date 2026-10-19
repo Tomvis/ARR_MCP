@@ -256,6 +256,9 @@ func (c *Client) ensureSession(ctx context.Context, stale string, retry bool) (s
 	return sid, nil
 }
 
+// userAgent is sent on every request in place of Go's default agent.
+const userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+
 // formContentType is the body encoding qBittorrent expects for every POST.
 const formContentType = "application/x-www-form-urlencoded"
 
@@ -284,7 +287,8 @@ func (c *Client) login(ctx context.Context) (string, error) {
 			Body:    c.redact(strings.TrimSpace(string(resp.body))),
 		}
 	}
-	if strings.TrimSpace(string(resp.body)) != "Ok." {
+	// qBittorrent 5.2 answers a whitelisted (auth-bypass) login with 204 and no body.
+	if resp.status != http.StatusNoContent && strings.TrimSpace(string(resp.body)) != "Ok." {
 		return "", fmt.Errorf("%s login failed: check username and password", c.spec.Name)
 	}
 	for _, ck := range resp.cookies {
@@ -315,6 +319,7 @@ func (c *Client) send(ctx context.Context, method, target string, payload []byte
 		return nil, fmt.Errorf("building %s request: %w", c.spec.Name, err)
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", userAgent)
 	if payload != nil {
 		req.Header.Set("Content-Type", contentType)
 	}
