@@ -261,16 +261,29 @@ func (c *Client) ensureSession(ctx context.Context, stale string, retry bool) (s
 		return "", err
 	}
 	s.sid, s.loggedIn = sid, true
+	if c.spec.Auth == AuthSession {
+		// Only the value is secret, and it can be echoed without its name.
+		_, sid, _ = strings.Cut(sid, "=")
+	}
 	s.remember(sid)
-	return sid, nil
+	return s.sid, nil
 }
 
 // formContentType is the body encoding qBittorrent expects for every POST.
 const formContentType = "application/x-www-form-urlencoded"
 
-// login performs the form login and returns the SID cookie. A service that
-// bypasses authentication for this client answers Ok. without a cookie, which
-// is accepted as an empty session.
+// isSessionCookie reports whether name is qBittorrent's session cookie: SID, or
+// since 5.2 QBT_SID_ followed by the WebUI port.
+func isSessionCookie(name string) bool {
+	return name == "SID" || strings.HasPrefix(name, "QBT_SID_")
+}
+
+// login performs the form login and returns the session cookie as name=value,
+// ready to be replayed. A service that bypasses authentication for this client
+// accepts the login without a cookie, which is taken as an empty session.
+//
+// qBittorrent before 5.2 answers 200 with Ok. or Fails. in the body. Later
+// versions answer 204 with no body, or 401.
 func (c *Client) login(ctx context.Context) (string, error) {
 	switch c.spec.Auth {
 	case AuthDSM:
@@ -296,12 +309,12 @@ func (c *Client) login(ctx context.Context) (string, error) {
 			Body:    c.redact(strings.TrimSpace(string(resp.body))),
 		}
 	}
-	if strings.TrimSpace(string(resp.body)) != "Ok." {
+	if resp.status != http.StatusNoContent && strings.TrimSpace(string(resp.body)) != "Ok." {
 		return "", fmt.Errorf("%s login failed: check username and password", c.spec.Name)
 	}
 	for _, ck := range resp.cookies {
-		if ck.Name == "SID" {
-			return ck.Value, nil
+		if isSessionCookie(ck.Name) {
+			return ck.Name + "=" + ck.Value, nil
 		}
 	}
 	return "", nil
@@ -374,7 +387,7 @@ func (c *Client) send(ctx context.Context, method, target string, payload []byte
 			// HttpOnly and SameSite are response attributes a server sets, and
 			// are never serialised on an outbound request cookie, so a Cookie
 			// value here only invites a false "insecure cookie" report.
-			req.Header.Set("Cookie", "SID="+sid)
+			req.Header.Set("Cookie", sid)
 		}
 	}
 

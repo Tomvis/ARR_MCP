@@ -227,6 +227,32 @@ func TestQBittorrentAddTorrentOmitsStoppedWhenFalse(t *testing.T) {
 	}
 }
 
+// qBittorrent 5.2 and later answer an add with counts instead of "Ok.".
+func TestQBittorrentAddTorrentReadsCounts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body    string
+		wantErr string
+	}{
+		"added":            {`{"added_torrent_ids":["abc"],"failure_count":0,"pending_count":0,"success_count":1}`, ""},
+		"still fetching":   {`{"added_torrent_ids":[],"failure_count":0,"pending_count":1,"success_count":0}`, ""},
+		"some not added":   {`{"added_torrent_ids":["abc"],"failure_count":2,"pending_count":1,"success_count":1}`, "2 of 4"},
+		"an unknown shape": {`{"status":"done"}`, "did not accept"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := fakeQBit52(t)
+			f.responses = map[string]string{"/api/v2/torrents/add": tc.body}
+
+			err := QBittorrentAddTorrent(context.Background(), qbitClient(f), AddTorrentRequest{URLs: []string{"magnet:?xt=urn:btih:abc"}})
+			if tc.wantErr == "" && err != nil {
+				t.Errorf("AddTorrent returned error: %v", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Errorf("error = %v, want it to mention %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // qBittorrent answers 200 with "Fails." for a URL it cannot add, so the body
 // is the only signal that anything went wrong.
 func TestQBittorrentAddTorrentRejectsNonOkBody(t *testing.T) {
@@ -482,7 +508,7 @@ func TestQBittorrentSetTorrentLimitsFillsOmittedShareLimitsWithGlobalDefault(t *
 	if got := strings.Join(tail(f), ","); got != want {
 		t.Errorf("requests = %s, want %s", got, want)
 	}
-	if f.lastBody != "hashes=aaa&inactiveSeedingTimeLimit=-2&ratioLimit=2&seedingTimeLimit=-2" {
+	if f.lastBody != "hashes=aaa&inactiveSeedingTimeLimit=-2&ratioLimit=2&seedingTimeLimit=-2&shareLimitAction=Default&shareLimitsMode=Default" {
 		t.Errorf("setShareLimits body = %q", f.lastBody)
 	}
 }
@@ -517,6 +543,22 @@ func TestQBittorrentSetGlobalLimitsTogglesAlternativeModeOnlyOnMismatch(t *testi
 	for _, p := range f.paths {
 		if strings.Contains(p, "toggleSpeedLimitsMode") {
 			t.Errorf("toggled alternative mode although it already matched: %v", f.paths)
+		}
+	}
+}
+
+// qBittorrent 5.2 refuses share limits without an action, 5.3 without a mode;
+// earlier versions ignore both.
+func TestQBittorrentSetShareLimitsSendsModeAndAction(t *testing.T) {
+	f := fakeQBit52(t)
+	ratio := 2.0
+
+	if err := QBittorrentSetTorrentLimits(context.Background(), qbitClient(f), []string{"abc"}, nil, nil, &ShareLimits{RatioLimit: &ratio}); err != nil {
+		t.Fatalf("SetTorrentLimits returned error: %v", err)
+	}
+	for _, want := range []string{"ratioLimit=2", "shareLimitsMode=Default", "shareLimitAction=Default"} {
+		if !strings.Contains(f.lastBody, want) {
+			t.Errorf("body %q lacks %s", f.lastBody, want)
 		}
 	}
 }

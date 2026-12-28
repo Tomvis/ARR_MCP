@@ -2,6 +2,7 @@ package arr
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"sort"
@@ -13,7 +14,8 @@ import (
 // qBittorrent's WebUI API v2 (wiki: WebUI-API-(qBittorrent-5.0)). Every
 // mutation is a form-encoded POST that answers 200 with an empty body; the
 // only ones that report failure in-band are login and torrents/add, which
-// answer "Ok." or "Fails." in the body. Torrent selectors are hashes joined
+// answer "Ok." or "Fails." in the body, and since 5.2 with a status and, for
+// an add, counts. Torrent selectors are hashes joined
 // with "|", or the literal "all". Version 5 renamed pause/resume to
 // stop/start and the add-time flag from paused to stopped.
 
@@ -298,8 +300,29 @@ func QBittorrentListTags(ctx context.Context, c *Client) ([]string, error) {
 	return GetJSON[[]string](ctx, c, "/torrents/tags")
 }
 
-// QBittorrentAddTorrent adds torrents by http, https or magnet URL. qBittorrent
-// answers 200 for every outcome and reports failure only through the body.
+// checkAdded reads the answer to an add. qBittorrent before 5.2 answers 200 for
+// every outcome, with Ok. or Fails. in the body. Later versions answer with
+// counts, and with a 409 when nothing was added.
+func checkAdded(body []byte) error {
+	got := strings.TrimSpace(string(body))
+	if got == "Ok." {
+		return nil
+	}
+	var counts struct {
+		Success *int `json:"success_count"`
+		Pending int  `json:"pending_count"`
+		Failure int  `json:"failure_count"`
+	}
+	if err := json.Unmarshal(body, &counts); err != nil || counts.Success == nil {
+		return fmt.Errorf("qbittorrent did not accept the torrent: %q", got)
+	}
+	if counts.Failure > 0 {
+		return fmt.Errorf("qbittorrent did not accept %d of %d torrents", counts.Failure, *counts.Success+counts.Pending+counts.Failure)
+	}
+	return nil
+}
+
+// QBittorrentAddTorrent adds torrents by http, https or magnet URL.
 func QBittorrentAddTorrent(ctx context.Context, c *Client, req AddTorrentRequest) error {
 	if len(req.URLs) == 0 {
 		return fmt.Errorf("at least one torrent url is required")
@@ -347,10 +370,7 @@ func QBittorrentAddTorrent(ctx context.Context, c *Client, req AddTorrentRequest
 	if err != nil {
 		return err
 	}
-	if got := strings.TrimSpace(string(body)); got != "Ok." {
-		return fmt.Errorf("qbittorrent did not accept the torrent: %q", got)
-	}
-	return nil
+	return checkAdded(body)
 }
 
 // QBittorrentStopTorrents stops (pauses) torrents.
@@ -471,6 +491,10 @@ func QBittorrentSetTorrentLimits(ctx context.Context, c *Client, hashes []string
 			"ratioLimit":               {ftoa(shareLimitDefault)},
 			"seedingTimeLimit":         {itoa(shareLimitDefault)},
 			"inactiveSeedingTimeLimit": {itoa(shareLimitDefault)},
+			// The action is required since 5.2 and the mode since 5.3; earlier
+			// versions ignore both.
+			"shareLimitsMode":  {"Default"},
+			"shareLimitAction": {"Default"},
 		}
 		if share.RatioLimit != nil {
 			form.Set("ratioLimit", ftoa(*share.RatioLimit))

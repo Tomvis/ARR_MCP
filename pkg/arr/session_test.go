@@ -13,17 +13,21 @@ import (
 // qbitFake imitates qBittorrent's WebUI: a form login that issues an SID
 // cookie, and every other path requiring that cookie.
 type qbitFake struct {
-	srv        *httptest.Server
-	logins     int
-	loginForm  url.Values
-	loginHdr   http.Header
-	lastHdr    http.Header
-	lastBody   string
-	lastCT     string
-	lastQuery  url.Values
-	paths      []string
-	sid        string
-	loginBody  string
+	srv       *httptest.Server
+	logins    int
+	loginForm url.Values
+	loginHdr  http.Header
+	lastHdr   http.Header
+	lastBody  string
+	lastCT    string
+	lastQuery url.Values
+	paths     []string
+	sid       string
+	loginBody string
+	// loginStatus is the status a login answers; 0 means 200.
+	loginStatus int
+	// cookieName is the session cookie's name: SID before qBittorrent 5.2.
+	cookieName string
 	issueSID   bool
 	requireSID bool
 	// responses maps a request path to the body served for it; paths not
@@ -33,7 +37,7 @@ type qbitFake struct {
 
 func fakeQBit(t *testing.T) *qbitFake {
 	t.Helper()
-	f := &qbitFake{loginBody: "Ok.", issueSID: true, requireSID: true}
+	f := &qbitFake{loginBody: "Ok.", cookieName: "SID", issueSID: true, requireSID: true}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.paths = append(f.paths, r.Method+" "+r.URL.Path)
 		if r.URL.Path == "/api/v2/auth/login" {
@@ -43,7 +47,10 @@ func fakeQBit(t *testing.T) *qbitFake {
 			f.loginHdr = r.Header.Clone()
 			if f.issueSID {
 				f.sid = fmt.Sprintf("sid-%d-0123456789", f.logins)
-				http.SetCookie(w, &http.Cookie{Name: "SID", Value: f.sid, Path: "/"})
+				http.SetCookie(w, &http.Cookie{Name: f.cookieName, Value: f.sid, Path: "/"})
+			}
+			if f.loginStatus != 0 {
+				w.WriteHeader(f.loginStatus)
 			}
 			_, _ = w.Write([]byte(f.loginBody))
 			return
@@ -54,7 +61,7 @@ func fakeQBit(t *testing.T) *qbitFake {
 		_ = r.ParseForm()
 		f.lastBody = r.PostForm.Encode()
 		if f.requireSID {
-			ck, err := r.Cookie("SID")
+			ck, err := r.Cookie(f.cookieName)
 			if err != nil || ck.Value != f.sid {
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write([]byte("Forbidden"))
@@ -167,6 +174,89 @@ func TestSessionAcceptsLoginWithoutCookieWhenAuthIsBypassed(t *testing.T) {
 	}
 	if got := f.lastHdr.Get("Cookie"); got != "" {
 		t.Errorf("Cookie = %q, want none when the server issued no SID", got)
+	}
+}
+
+// fakeQBit52 imitates qBittorrent 5.2 and later: a login answers 204 with no
+// body, and the session cookie is named after the WebUI port.
+func fakeQBit52(t *testing.T) *qbitFake {
+	t.Helper()
+	f := fakeQBit(t)
+	f.loginBody = ""
+	f.loginStatus = http.StatusNoContent
+	f.cookieName = "QBT_SID_8080"
+	return f
+}
+
+func TestSessionReplaysThePortNamedCookieOfQBittorrent52(t *testing.T) {
+	f := fakeQBit52(t)
+
+	if _, err := qbitClient(f).Get(context.Background(), "/app/version"); err != nil {
+		t.Fatalf("Get returned error: %v", err)
+	}
+	if got, want := f.lastHdr.Get("Cookie"), "QBT_SID_8080="+f.sid; got != want {
+		t.Errorf("Cookie = %q, want %q", got, want)
+	}
+	if f.logins != 1 {
+		t.Errorf("logins = %d, want 1", f.logins)
+	}
+}
+
+func TestSessionRelogsInWhenAPortNamedCookieExpires(t *testing.T) {
+	f := fakeQBit52(t)
+	c := qbitClient(f)
+
+	if _, err := c.Get(context.Background(), "/app/version"); err != nil {
+		t.Fatalf("first Get: %v", err)
+	}
+	f.sid = "rotated-by-server"
+
+	if _, err := c.Get(context.Background(), "/app/version"); err != nil {
+		t.Fatalf("Get after expiry: %v", err)
+	}
+	if f.logins != 2 {
+		t.Errorf("logins = %d, want 2", f.logins)
+	}
+}
+
+func TestSessionAcceptsQBittorrent52LoginWithoutCookieWhenAuthIsBypassed(t *testing.T) {
+	f := fakeQBit52(t)
+	f.issueSID = false
+	f.requireSID = false
+
+	if _, err := qbitClient(f).Get(context.Background(), "/app/version"); err != nil {
+		t.Fatalf("Get returned error: %v", err)
+	}
+	if got := f.lastHdr.Get("Cookie"); got != "" {
+		t.Errorf("Cookie = %q, want none when the server issued none", got)
+	}
+}
+
+// qBittorrent 5.2 refuses a wrong password with a 401 rather than "Fails.".
+func TestSessionReportsQBittorrent52LoginRefusal(t *testing.T) {
+	f := fakeQBit52(t)
+	f.loginStatus = http.StatusUnauthorized
+	f.issueSID = false
+
+	_, err := qbitClient(f).Get(context.Background(), "/app/version")
+	if err == nil || !strings.Contains(err.Error(), "login") || !strings.Contains(err.Error(), "401") {
+		t.Errorf("error = %v, want the login named with its 401", err)
+	}
+	if len(f.paths) != 1 {
+		t.Errorf("requests = %v, want only the login attempt", f.paths)
+	}
+}
+
+// An error that echoes the session id must not carry it out, whatever the
+// cookie holding it is called.
+func TestSessionIDOfAPortNamedCookieIsRedacted(t *testing.T) {
+	f := fakeQBit52(t)
+	c := qbitClient(f)
+	if _, err := c.Get(context.Background(), "/app/version"); err != nil {
+		t.Fatalf("Get returned error: %v", err)
+	}
+	if got := c.redact("rejected " + f.sid); strings.Contains(got, f.sid) {
+		t.Errorf("redact left the session id in %q", got)
 	}
 }
 
